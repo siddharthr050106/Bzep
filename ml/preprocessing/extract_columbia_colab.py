@@ -2,27 +2,33 @@ import os
 import argparse
 import numpy as np
 import cv2
-import face_alignment
-import torch
+import mediapipe as mp
 from tqdm import tqdm
 from pathlib import Path
 
 """
-Columbia Gaze Feature Extraction (Google Colab - GPU)
-Processes raw images to extract normalized gaze deviation scores (0.0 to 1.0).
-Optimized for Colab environments with periodic status printing.
+Columbia Gaze Feature Extraction (MediaPipe Version)
+Extremely fast extraction (~20ms per image).
 """
 
 def extract_columbia_gaze(dataset_path: str, output_path: str, log_interval: int = 100):
-    print(f"Initializing face-alignment model on {'CUDA' if torch.cuda.is_available() else 'CPU'}...")
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print("Initializing MediaPipe Face Mesh...")
+    mp_face_mesh = mp.solutions.face_mesh
     
-    # Initialize 2D landmark detector
-    fa = face_alignment.FaceAlignment(face_alignment.LandmarksType.TWO_D, device=device, face_detector='sfd')
+    # Initialize MediaPipe
+    face_mesh = mp_face_mesh.FaceMesh(
+        static_image_mode=True,
+        max_num_faces=1,
+        refine_landmarks=True, # Required for Iris tracking
+        min_detection_confidence=0.5
+    )
     
     image_paths = sorted(list(Path(dataset_path).rglob("*.jpg")) + list(Path(dataset_path).rglob("*.png")))
+    # Filter out Mac metadata files
+    image_paths = [p for p in image_paths if "__MACOSX" not in str(p) and not p.name.startswith("._")]
+    
     total_images = len(image_paths)
-    print(f"Found {total_images} images in {dataset_path}")
+    print(f"Found {total_images} valid images in {dataset_path}")
     
     if total_images == 0:
         print("Error: No images found.")
@@ -31,9 +37,8 @@ def extract_columbia_gaze(dataset_path: str, output_path: str, log_interval: int
     scores = []
     failed_detections = 0
     
-    print("Starting extraction...")
+    print("Starting fast extraction...")
     for idx, img_path in enumerate(image_paths):
-        # Periodically print status for tracking
         if (idx + 1) % log_interval == 0:
             print(f"Status: Processed {idx + 1}/{total_images} images ({((idx + 1)/total_images)*100:.1f}%)")
 
@@ -44,24 +49,26 @@ def extract_columbia_gaze(dataset_path: str, output_path: str, log_interval: int
             continue
             
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        preds = fa.get_landmarks(rgb)
+        results = face_mesh.process(rgb)
         
-        if preds is not None and len(preds) > 0:
-            landmarks = preds[0]
-            # Eye landmarks: 36-41 (right)
-            right_eye_pts = landmarks[36:42]
+        if results.multi_face_landmarks:
+            landmarks = results.multi_face_landmarks[0].landmark
             
-            # Approximate pupil position via mean
-            pupil_approx = np.mean(right_eye_pts, axis=0) 
-            right_inner = right_eye_pts[3]
-            right_outer = right_eye_pts[0]
+            # MediaPipe Iris landmarks for right eye are around 468-472
+            # We use the horizontal position of the iris (468) relative to eye corners (33, 133)
+            # Normalizing to 0-1
+            p_iris = landmarks[468] # Right iris center
+            p_inner = landmarks[133] # Right inner corner
+            p_outer = landmarks[33] # Right outer corner
             
-            eye_width = np.linalg.norm(right_outer - right_inner)
-            dist_inner = np.linalg.norm(pupil_approx - right_inner)
-            dist_outer = np.linalg.norm(pupil_approx - right_outer)
+            # Calculate horizontal ratio
+            # (iris_x - inner_x) / (outer_x - inner_x)
+            width = abs(p_outer.x - p_inner.x)
+            dist = abs(p_iris.x - p_inner.x)
             
-            asymmetry = (dist_inner - dist_outer) / (eye_width + 1e-6)
-            gaze_score = min(1.0, max(0.0, abs(asymmetry) * 2.0))
+            ratio = dist / (width + 1e-6)
+            # Map 0.5 (center) to 0.0, and deviations to 1.0
+            gaze_score = min(1.0, abs(ratio - 0.5) * 4.0)
             scores.append(gaze_score)
         else:
             failed_detections += 1
@@ -79,7 +86,7 @@ def extract_columbia_gaze(dataset_path: str, output_path: str, log_interval: int
     print(f"Saved results to: {output_path}")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Extract gaze scores (Colab GPU Version)")
+    parser = argparse.ArgumentParser(description="Extract gaze scores (MediaPipe Version)")
     parser.add_argument("--input", type=str, required=True, help="Path to raw Columbia Gaze dataset folder")
     parser.add_argument("--output", type=str, required=True, help="Path to save the output .npy file")
     parser.add_argument("--log-interval", type=int, default=100, help="Print status every N images")
